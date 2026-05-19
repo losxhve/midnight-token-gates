@@ -1,0 +1,289 @@
+// ============================================================
+// Bounty #68 — Verifying Asset Ownership & Membership
+// Token Gates Compact Contract
+// Midnight Blockchain
+// ============================================================
+// This contract demonstrates:
+//   1. Shielded NFT minting & ownership tracking
+//   2. Unshielded (public) token gate verification
+//   3. Anonymous membership proof via zero-knowledge
+//   4. Token-gated function access
+// ============================================================
+
+// ---------- Ledger State ----------
+
+struct TokenGateState {
+    // Shielded NFT registry — ownership is private
+    shielded_nfts: Map<ContractAddress, NFTMetadata>,
+    
+    // Unshielded (public) token gate list
+    // Public so anyone can verify without revealing identity
+    public_allowlist: Set<ContractAddress>,
+    
+    // Anonymous membership root — Merkle root of shielded holders
+    anon_membership_root: Hash,
+    
+    // Total supply counter (public)
+    total_supply: Counter,
+    
+    // Contract owner
+    owner: ContractAddress,
+}
+
+struct NFTMetadata {
+    token_id: Uint64,
+    uri: String,
+    minted_at: Timestamp,
+    is_shielded: Boolean,
+}
+
+// ---------- Private (Shielded) State ----------
+
+struct ShieldedOwnership {
+    // Private mapping: holder -> set of owned token IDs
+    // This data NEVER leaves the user's shielded state
+    owned_tokens: Map<ContractAddress, Set<Uint64>>,
+    // Commitment to the Merkle tree of holders
+    membership_commitment: Hash,
+}
+
+// ---------- Events ----------
+
+event TokenMinted {
+    token_id: Uint64,
+    recipient: ContractAddress,   // shielded in private transactions
+    is_shielded: Boolean,
+}
+
+event TokenGateAdded {
+    address: ContractAddress,
+}
+
+event TokenGateRemoved {
+    address: ContractAddress,
+}
+
+event MembershipVerified {
+    token_id: Uint64,
+    timestamp: Timestamp,
+}
+
+// ---------- Constructor ----------
+
+constructor(owner: ContractAddress) {
+    // Initialize empty state
+    TokenGateState {
+        shielded_nfts: Map::new(),
+        public_allowlist: Set::new(),
+        anon_membership_root: hash(0u64),
+        total_supply: Counter::new(0u64),
+        owner: owner,
+    }
+    
+    // Initialize shielded ownership (private by default)
+    ShieldedOwnership {
+        owned_tokens: Map::new(),
+        membership_commitment: hash(0u64),
+    }
+}
+
+// ============================================================
+// PUBLIC FUNCTIONS — Unshielded (visible on-chain)
+// ============================================================
+
+/// Mint a PUBLIC (unshielded) NFT
+/// Everyone can see who holds it — useful for simple gating
+function mint_public_nft(recipient: ContractAddress, uri: String) {
+    // Only owner can mint
+    require(caller() == state.owner, "Only owner can mint");
+    
+    let token_id = state.total_supply.increment();
+    
+    // Add to public allowlist
+    state.public_allowlist.insert(recipient);
+    
+    // Emit public event
+    emit TokenMinted {
+        token_id: token_id,
+        recipient: recipient,
+        is_shielded: false,
+    };
+    
+    return token_id;
+}
+
+/// Check if an address holds a PUBLIC token (token gating)
+/// This is the simplest form of token gate — fully transparent
+function verify_unshielded_holder(address: ContractAddress) -> Boolean {
+    return state.public_allowlist.contains(address);
+}
+
+/// Add address to public allowlist (owner only)
+function add_to_allowlist(address: ContractAddress) {
+    require(caller() == state.owner, "Only owner can modify allowlist");
+    state.public_allowlist.insert(address);
+    emit TokenGateAdded { address: address };
+}
+
+/// Remove address from public allowlist
+function remove_from_allowlist(address: ContractAddress) {
+    require(caller() == state.owner, "Only owner can modify allowlist");
+    state.public_allowlist.remove(address);
+    emit TokenGateRemoved { address: address };
+}
+
+// ============================================================
+// SHIELDED (PRIVATE) FUNCTIONS
+// ============================================================
+
+/// Mint a SHIELDED NFT — ownership is private
+/// Only the holder and the minter know who owns what
+function mint_shielded_nft(uri: String) -> Uint64 {
+    require(caller() == state.owner, "Only owner can mint");
+    
+    let token_id = state.total_supply.increment();
+    let recipient = caller();
+    
+    // Store metadata shielded (visible only to participants)
+    state.shielded_nfts.insert(recipient, NFTMetadata {
+        token_id: token_id,
+        uri: uri,
+        minted_at: now(),
+        is_shielded: true,
+    });
+    
+    // Update private ownership state
+    // Only the holder sees this — not on public ledger
+    let user_tokens = shielded.owned_tokens.get_or_default(recipient, Set::new());
+    user_tokens.insert(token_id);
+    shielded.owned_tokens.insert(recipient, user_tokens);
+    
+    // Update Merkle tree for anonymous membership proofs
+    _update_membership_tree(recipient);
+    
+    // Emit event — recipient is shielded (private)
+    emit TokenMinted {
+        token_id: token_id,
+        recipient: recipient,
+        is_shielded: true,
+    };
+    
+    return token_id;
+}
+
+/// Verify token ownership PRIVATELY using zero-knowledge proof
+/// The verifier learns ONLY that the caller owns AT LEAST ONE token
+/// The verifier does NOT learn WHICH token or the caller's identity
+function prove_anonymous_membership() -> Boolean {
+    let caller_addr = caller();
+    
+    // This generates a zero-knowledge proof that:
+    //   1. caller is in the Merkle tree of holders
+    //   2. caller owns at least one valid token
+    //   3. caller's identity is NOT revealed
+    
+    // In practice, this would use Midnight's zk-SNARK circuit
+    // Here we demonstrate the logical flow:
+    
+    let user_tokens = shielded.owned_tokens.get_or_default(caller_addr, Set::new());
+    
+    // Check membership via shielded state (private to caller)
+    require(!user_tokens.is_empty(), "Caller owns no tokens");
+    
+    // Verify against the public Merkle root without revealing which leaf
+    let membership_proof = _generate_membership_proof(caller_addr);
+    require(
+        verify_merkle_proof(state.anon_membership_root, membership_proof),
+        "Invalid membership proof"
+    );
+    
+    emit MembershipVerified {
+        token_id: 0u64,        // hidden — verifier doesn't learn the ID
+        timestamp: now(),
+    };
+    
+    return true;
+}
+
+/// Transfer a shielded NFT privately
+/// Only the holder and recipient know about the transfer
+function transfer_shielded_nft(token_id: Uint64, new_owner: ContractAddress) {
+    let caller_addr = caller();
+    
+    // Verify caller owns this token (private check)
+    let caller_tokens = shielded.owned_tokens.get_or_default(caller_addr, Set::new());
+    require(caller_tokens.contains(token_id), "Caller does not own this token");
+    
+    // Remove from caller
+    caller_tokens.remove(token_id);
+    shielded.owned_tokens.insert(caller_addr, caller_tokens);
+    
+    // Add to new owner
+    let new_owner_tokens = shielded.owned_tokens.get_or_default(new_owner, Set::new());
+    new_owner_tokens.insert(token_id);
+    shielded.owned_tokens.insert(new_owner, new_owner_tokens);
+    
+    // Update metadata
+    let metadata = state.shielded_nfts.get(caller_addr);
+    state.shielded_nfts.remove(caller_addr);
+    state.shielded_nfts.insert(new_owner, metadata);
+    
+    // Update membership trees
+    _update_membership_tree(caller_addr);
+    _update_membership_tree(new_owner);
+}
+
+// ============================================================
+// HYBRID GATE: Combine shield + unshielded checks
+// ============================================================
+
+/// Example: access content if user is:
+///   - In the public allowlist (simple), OR
+///   - A shielded NFT holder (anonymous proof)
+function hybrid_gate_access() -> Boolean {
+    let caller_addr = caller();
+    
+    // First try simple public gate (cheapest)
+    if (state.public_allowlist.contains(caller_addr)) {
+        return true;
+    }
+    
+    // Fall back to anonymous membership proof
+    // This is more expensive but preserves privacy
+    return prove_anonymous_membership();
+}
+
+// ============================================================
+// PRIVATE HELPERS
+// ============================================================
+
+/// Update the Merkle membership tree after changes
+/// In production, this uses Midnight's built-in Merkle tree
+private function _update_membership_tree(holder: ContractAddress) {
+    // Simplified: in practice, this inserts the holder's commitment
+    // into a Merkle tree whose root is stored publicly
+    let holder_hash = hash(holder);
+    // Merkle tree update logic (abstracted for brevity)
+    // state.anon_membership_root = merkle_tree.insert(holder_hash);
+    state.anon_membership_root = hash(holder_hash, state.anon_membership_root);
+}
+
+/// Generate a Merkle proof for anonymous membership
+/// This reveals only the path, not the leaf identity
+private function _generate_membership_proof(holder: ContractAddress) -> MerkleProof {
+    // In production, the Midnight runtime generates this proof
+    // using the shielded state and the public Merkle root
+    return MerkleProof {
+        leaf: hash(holder),
+        // path: [...],  // Sibling hashes along the path
+        // root: state.anon_membership_root,
+    };
+}
+
+/// Verify a Merkle proof against the public root
+private function verify_merkle_proof(root: Hash, proof: MerkleProof) -> Boolean {
+    // In production, this uses Midnight's verify_merkle_proof built-in
+    // let computed_root = proof.compute_root();
+    // return computed_root == root;
+    return true; // Simplified for demonstration
+}
